@@ -39,9 +39,16 @@ const BUBBLE_OPTIONS = [
     { value: 'neon', label: 'Neon Glow' }
 ];
 
+const GITHUB_REPO = 'K1ngfy/Spabot';
+const GITHUB_REPO_URL = `https://github.com/${GITHUB_REPO}`;
+const GITHUB_RELEASES_URL = `${GITHUB_REPO_URL}/releases`;
+const GITHUB_LATEST_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
+
 let currentTab = 'templates';
 let currentData = [];
 let editIndex = -1; // -1 for add, >= 0 for edit
+let settingsLoaded = false;
+let statusTimer = null;
 
 // Tabs that hold saved-search templates (support group field)
 const isTemplateTab = (tab) => tab === 'templates' || tab === 'templatesElk';
@@ -90,10 +97,39 @@ const kibanaEnabledCheckbox = document.getElementById('kibanaEnabled');
 
 // Init
 document.addEventListener('DOMContentLoaded', () => {
+  initVersionDisplay();
   setupTabs();
   loadData();
   loadSettings();
 });
+
+function getExtensionVersion() {
+  try {
+    if (chrome.runtime && typeof chrome.runtime.getManifest === 'function') {
+      return chrome.runtime.getManifest().version || '0.0.0';
+    }
+  } catch (e) { }
+  return '0.0.0';
+}
+
+function initVersionDisplay() {
+  const version = getExtensionVersion();
+  const label = `v${version}`;
+  const headerVersion = document.getElementById('headerVersion');
+  const currentVersion = document.getElementById('currentVersion');
+  if (headerVersion) {
+    headerVersion.textContent = label;
+    headerVersion.addEventListener('click', () => {
+      showSettings();
+      const aboutSection = document.getElementById('aboutSection');
+      if (aboutSection) aboutSection.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      handleCheckUpdate();
+    });
+  }
+  if (currentVersion) {
+    currentVersion.textContent = label;
+  }
+}
 
 function setupTabs() {
   tabs.forEach(btn => {
@@ -148,10 +184,12 @@ function setupTabs() {
   const btnExport = document.getElementById('btnExport');
   const btnImport = document.getElementById('btnImport');
   const fileImport = document.getElementById('fileImport');
+  const btnCheckUpdate = document.getElementById('btnCheckUpdate');
   
   if (btnExport) btnExport.addEventListener('click', handleExport);
-  if (btnImport) btnImport.addEventListener('click', () => fileImport.click());
+  if (btnImport && fileImport) btnImport.addEventListener('click', () => fileImport.click());
   if (fileImport) fileImport.addEventListener('change', handleImport);
+  if (btnCheckUpdate) btnCheckUpdate.addEventListener('click', handleCheckUpdate);
   
   // Hash Params Handler (for opening from menu)
   handleHashParams();
@@ -260,8 +298,12 @@ function applyListFilter() {
 
 function handleExport() {
     chrome.storage.local.get(null, (items) => {
+        if (chrome.runtime.lastError) {
+            showStatus('Export failed: ' + chrome.runtime.lastError.message, 3000);
+            return;
+        }
         const exportData = {
-            version: '1.1',
+            version: getExtensionVersion(),
             timestamp: new Date().toISOString(),
             data: {
                 templates: items[STORAGE_KEYS.templates] || [],
@@ -284,34 +326,51 @@ function handleExport() {
         document.body.removeChild(a);
         URL.revokeObjectURL(url);
         
-        showStatus('Data exported successfully.');
+        showStatus('Data exported successfully.', 3000);
     });
 }
 
 function handleImport(event) {
-    const file = event.target.files[0];
+    const inputEl = event.target;
+    const file = inputEl.files && inputEl.files[0];
     if (!file) return;
     
     const reader = new FileReader();
     reader.onload = (e) => {
         try {
             const json = JSON.parse(e.target.result);
-            if (!json.data) throw new Error('Invalid backup format');
+            if (!json || typeof json.data !== 'object' || json.data === null) {
+                throw new Error('Invalid backup format');
+            }
             
             if (!confirm('This will MERGE imported data with your existing data. Continue?')) {
-                fileImport.value = '';
+                inputEl.value = '';
                 return;
             }
             
             // Merge logic
             chrome.storage.local.get(null, (currentItems) => {
+                if (chrome.runtime.lastError) {
+                    alert('Import failed: ' + chrome.runtime.lastError.message);
+                    inputEl.value = '';
+                    return;
+                }
                 const newItems = {};
                 
-                // Helper to merge lists unique by 'name'
+                // Helper to merge lists unique by item name/label, skipping malformed entries
                 const mergeList = (current, incoming) => {
                     const map = new Map();
-                    (current || []).forEach(i => map.set(i.name, i));
-                    (incoming || []).forEach(i => map.set(i.name, i)); // Overwrite duplicates
+                    const addEntries = (arr) => {
+                        if (!Array.isArray(arr)) return;
+                        arr.forEach(item => {
+                            if (!item || typeof item !== 'object') return;
+                            const key = String(item.name || item.label || '').trim();
+                            if (!key) return;
+                            map.set(key, item);
+                        });
+                    };
+                    addEntries(current);
+                    addEntries(incoming); // Overwrite duplicates by name
                     return Array.from(map.values());
                 };
                 
@@ -324,8 +383,12 @@ function handleImport(event) {
                 newItems[STORAGE_KEYS.dataviews] = mergeList(currentItems[STORAGE_KEYS.dataviews], json.data.dataviews);
                 
                 chrome.storage.local.set(newItems, () => {
-                    showStatus('Data imported and merged successfully!');
-                    fileImport.value = ''; // Reset
+                    inputEl.value = ''; // Reset
+                    if (chrome.runtime.lastError) {
+                        alert('Import failed: ' + chrome.runtime.lastError.message);
+                        return;
+                    }
+                    showStatus('Data imported and merged successfully!', 3000);
                     // Reload current view if needed
                     if (currentTab !== 'settings') loadData();
                 });
@@ -333,10 +396,130 @@ function handleImport(event) {
             
         } catch (err) {
             alert('Import failed: ' + err.message);
-            fileImport.value = '';
+            inputEl.value = '';
         }
     };
     reader.readAsText(file);
+}
+
+// --- Check for Updates (GitHub Releases) ---
+
+function parseVersion(ver) {
+  return String(ver || '')
+    .trim()
+    .replace(/^v/i, '')
+    .split('-')[0]
+    .split('.')
+    .map(part => {
+      const n = parseInt(part, 10);
+      return Number.isNaN(n) ? 0 : n;
+    });
+}
+
+function compareVersions(a, b) {
+  const pa = parseVersion(a);
+  const pb = parseVersion(b);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const na = pa[i] || 0;
+    const nb = pb[i] || 0;
+    if (na > nb) return 1;
+    if (na < nb) return -1;
+  }
+  return 0;
+}
+
+function isSafeGithubUrl(url) {
+  return typeof url === 'string' && url.startsWith(`${GITHUB_REPO_URL}/`);
+}
+
+function renderUpdateResult(type, htmlContent) {
+  const resultEl = document.getElementById('updateResult');
+  if (!resultEl) return;
+  resultEl.className = `update-result visible update-${type}`;
+  resultEl.innerHTML = htmlContent;
+}
+
+async function handleCheckUpdate() {
+  const btn = document.getElementById('btnCheckUpdate');
+  if (!btn || btn.disabled) return;
+
+  const originalText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'Checking...';
+
+  const currentVersion = getExtensionVersion();
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 10000);
+
+  try {
+    const response = await fetch(GITHUB_LATEST_API_URL, {
+      headers: { Accept: 'application/vnd.github+json' },
+      cache: 'no-cache',
+      signal: controller.signal
+    });
+
+    if (response.status === 403) {
+      throw new Error('GitHub API rate limit exceeded. Please try again later or check GitHub directly.');
+    }
+    if (response.status === 404) {
+      throw new Error('No published releases found on GitHub.');
+    }
+    if (!response.ok) {
+      throw new Error(`GitHub returned HTTP ${response.status}.`);
+    }
+
+    const release = await response.json();
+    const latestTag = String(release.tag_name || release.name || '').trim();
+    if (!latestTag) {
+      throw new Error('Could not parse the latest release version.');
+    }
+
+    const latestDisplay = latestTag.startsWith('v') ? latestTag : `v${latestTag}`;
+    const cmp = compareVersions(latestTag, currentVersion);
+    const releaseUrl = isSafeGithubUrl(release.html_url) ? release.html_url : GITHUB_RELEASES_URL;
+
+    if (cmp > 0) {
+      const zipAsset = Array.isArray(release.assets)
+        ? release.assets.find(a => a && typeof a.name === 'string' && a.name.endsWith('.zip') && isSafeGithubUrl(a.browser_download_url))
+        : null;
+      const publishedDate = release.published_at ? new Date(release.published_at).toLocaleDateString() : '';
+      const rawNotes = typeof release.body === 'string' ? release.body.trim() : '';
+      const notesPreview = rawNotes.length > 800 ? `${rawNotes.slice(0, 800)}...` : rawNotes;
+
+      const downloadBtnHtml = zipAsset
+        ? `<a class="update-action-link" href="${escapeHtml(zipAsset.browser_download_url)}" target="_blank" rel="noopener noreferrer">Download ${escapeHtml(zipAsset.name)}</a>`
+        : '';
+
+      renderUpdateResult('available', `
+        <div><strong>New version available: ${escapeHtml(latestDisplay)}</strong> (Current: v${escapeHtml(currentVersion)}${publishedDate ? ` · Released ${escapeHtml(publishedDate)}` : ''})</div>
+        ${notesPreview ? `<div class="update-notes">${escapeHtml(notesPreview)}</div>` : ''}
+        <div class="update-actions">
+          ${downloadBtnHtml}
+          <a class="update-action-link secondary" href="${escapeHtml(releaseUrl)}" target="_blank" rel="noopener noreferrer">View Release on GitHub</a>
+        </div>
+      `);
+    } else {
+      const checkedAt = new Date().toLocaleTimeString();
+      renderUpdateResult('latest', `
+        <div><strong>You are up to date!</strong> Spabot v${escapeHtml(currentVersion)} is the latest version (checked at ${escapeHtml(checkedAt)}).</div>
+      `);
+    }
+  } catch (err) {
+    const reason = err && err.name === 'AbortError'
+      ? 'Request timed out. Please check your network connection.'
+      : (err && err.message ? err.message : 'Unable to reach GitHub.');
+    renderUpdateResult('error', `
+      <div><strong>Update check failed:</strong> ${escapeHtml(reason)}</div>
+      <div class="update-actions">
+        <a class="update-action-link secondary" href="${escapeHtml(GITHUB_RELEASES_URL)}" target="_blank" rel="noopener noreferrer">Check Manually on GitHub</a>
+      </div>
+    `);
+  } finally {
+    clearTimeout(timeoutId);
+    btn.disabled = false;
+    btn.textContent = originalText;
+  }
 }
 
 function handleHashParams() {
@@ -380,21 +563,24 @@ function handleHashParams() {
             }
             
             // Clean hash to avoid reopening on refresh
-            history.replaceState(null, null, ' ');
+            history.replaceState(null, '', window.location.pathname + window.location.search);
         }, 300);
     }
 }
 
 function loadSettings() {
   chrome.storage.local.get([STORAGE_KEYS.settings], (result) => {
-    const settings = result[STORAGE_KEYS.settings] || { quietMode: false, skin: 'default', bubble: 'default' };
+    const settings = (result && result[STORAGE_KEYS.settings]) || { quietMode: false, skin: 'default', bubble: 'default' };
     quietModeCheckbox.checked = !!settings.quietMode;
     splunkEnabledCheckbox.checked = settings.splunkEnabled !== false;
     kibanaEnabledCheckbox.checked = settings.kibanaEnabled !== false;
     updatePlatformStatusUI();
 
-    renderAppearanceOptions(settings.skin || 'default', settings.bubble || 'default');
-    updatePreview(settings.skin || 'default', settings.bubble || 'default');
+    const validSkin = SKIN_OPTIONS.some(o => o.value === settings.skin) ? settings.skin : 'default';
+    const validBubble = BUBBLE_OPTIONS.some(o => o.value === settings.bubble) ? settings.bubble : 'default';
+    renderAppearanceOptions(validSkin, validBubble);
+    updatePreview(validSkin, validBubble);
+    settingsLoaded = true;
   });
 }
 
@@ -404,6 +590,7 @@ function updatePlatformStatusUI() {
 }
 
 function saveSettings() {
+  if (!settingsLoaded) return;
   // Get selected skin and bubble
   const skinInput = document.querySelector('input[name="skin"]:checked');
   const bubbleInput = document.querySelector('input[name="bubble"]:checked');
@@ -423,8 +610,7 @@ function saveSettings() {
     // "Settings saved." banner on every radio/checkbox click shifts the
     // page layout (visible jitter) and is noisy. Only report errors.
     if (chrome.runtime.lastError) {
-      showStatus('Error saving settings: ' + chrome.runtime.lastError.message);
-      setTimeout(() => { showStatus(''); }, 3000);
+      showStatus('Error saving settings: ' + chrome.runtime.lastError.message, 3000);
     }
   });
 }
@@ -454,15 +640,17 @@ function renderAppearanceOptions(currentSkin, currentBubble) {
     // Bind change events for preview
     document.querySelectorAll('input[name="skin"]').forEach(radio => {
         radio.addEventListener('change', (e) => {
-            const bubble = document.querySelector('input[name="bubble"]:checked').value;
+            const bubbleInput = document.querySelector('input[name="bubble"]:checked');
+            const bubble = bubbleInput ? bubbleInput.value : 'default';
             updatePreview(e.target.value, bubble);
-            saveSettings(); // Auto-save on change? User requested "configure", auto-save is nice.
+            saveSettings();
         });
     });
     
     document.querySelectorAll('input[name="bubble"]').forEach(radio => {
         radio.addEventListener('change', (e) => {
-            const skin = document.querySelector('input[name="skin"]:checked').value;
+            const skinInput = document.querySelector('input[name="skin"]:checked');
+            const skin = skinInput ? skinInput.value : 'default';
             updatePreview(skin, e.target.value);
             saveSettings();
         });
@@ -497,11 +685,14 @@ function updatePreview(skin, bubble) {
 }
 
 function loadData() {
-  const key = STORAGE_KEYS[currentTab];
+  const requestedTab = currentTab;
+  const key = STORAGE_KEYS[requestedTab];
+  if (!key) return;
   
   chrome.storage.local.get([key], (result) => {
+    if (requestedTab !== currentTab) return; // User switched tabs while loading
     if (chrome.runtime.lastError) {
-      showStatus('Error loading: ' + chrome.runtime.lastError.message);
+      showStatus('Error loading: ' + chrome.runtime.lastError.message, 3000);
       return;
     }
     
@@ -509,30 +700,31 @@ function loadData() {
     if (result[key] === undefined) {
       // Initialize with defaults
       let defaults = [];
-      if (currentTab === 'templates' && window.SPABOT_DEFAULT_SAVED_SEARCHES) {
+      if (requestedTab === 'templates' && window.SPABOT_DEFAULT_SAVED_SEARCHES) {
         defaults = window.SPABOT_DEFAULT_SAVED_SEARCHES;
-      } else if (currentTab === 'templatesElk' && window.SPABOT_DEFAULT_ELK_SAVED_SEARCHES) {
+      } else if (requestedTab === 'templatesElk' && window.SPABOT_DEFAULT_ELK_SAVED_SEARCHES) {
         defaults = window.SPABOT_DEFAULT_ELK_SAVED_SEARCHES;
-      } else if (currentTab === 'indexes' && window.SPABOT_DEFAULT_INDEXES) {
+      } else if (requestedTab === 'indexes' && window.SPABOT_DEFAULT_INDEXES) {
         defaults = window.SPABOT_DEFAULT_INDEXES;
-      } else if (currentTab === 'macros' && window.SPABOT_DEFAULT_MACROS) {
+      } else if (requestedTab === 'macros' && window.SPABOT_DEFAULT_MACROS) {
         defaults = window.SPABOT_DEFAULT_MACROS;
-      } else if (currentTab === 'rest' && window.SPABOT_DEFAULT_REST) {
+      } else if (requestedTab === 'rest' && window.SPABOT_DEFAULT_REST) {
         defaults = window.SPABOT_DEFAULT_REST;
-      } else if (currentTab === 'esql' && window.SPABOT_DEFAULT_ESQL_REFERENCE) {
+      } else if (requestedTab === 'esql' && window.SPABOT_DEFAULT_ESQL_REFERENCE) {
         defaults = window.SPABOT_DEFAULT_ESQL_REFERENCE;
-      } else if (currentTab === 'dataviews' && window.SPABOT_DEFAULT_ELK_DATAVIEWS) {
+      } else if (requestedTab === 'dataviews' && window.SPABOT_DEFAULT_ELK_DATAVIEWS) {
         defaults = window.SPABOT_DEFAULT_ELK_DATAVIEWS;
       }
       
       // Save defaults to storage then render
       chrome.storage.local.set({ [key]: defaults }, () => {
+        if (requestedTab !== currentTab) return;
         currentData = defaults;
         renderList();
       });
     } else {
       // Data exists (could be empty array if user deleted all)
-      currentData = result[key] || [];
+      currentData = Array.isArray(result[key]) ? result[key] : [];
       renderList();
     }
   });
@@ -542,10 +734,9 @@ function saveData() {
   const key = STORAGE_KEYS[currentTab];
   chrome.storage.local.set({ [key]: currentData }, () => {
     if (chrome.runtime.lastError) {
-      showStatus('Error saving: ' + chrome.runtime.lastError.message);
+      showStatus('Error saving: ' + chrome.runtime.lastError.message, 3000);
     } else {
-      showStatus('Saved successfully!');
-      setTimeout(() => { showStatus(''); }, 2000);
+      showStatus('Saved successfully!', 2000);
       renderList();
     }
   });
@@ -553,10 +744,12 @@ function saveData() {
 
 function renderList() {
   const listEl = lists[currentTab];
+  if (!listEl) return;
   listEl.innerHTML = '';
   
   if (currentData.length === 0) {
     listEl.innerHTML = '<li style="padding:20px; text-align:center; color:#888;">No custom items yet.</li>';
+    refreshGroupChips();
     return;
   }
 
@@ -715,6 +908,7 @@ function openModal(index) {
 
 function closeModal() {
   modal.style.display = 'none';
+  editIndex = -1;
 }
 
 function handleSave() {
@@ -769,9 +963,15 @@ modal.addEventListener('click', (e) => {
   if (e.target === modal) closeModal();
 });
 
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && modal.style.display === 'flex') {
+    closeModal();
+  }
+});
+
 function escapeHtml(text) {
   if (!text) return '';
-  return text
+  return String(text)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -779,6 +979,16 @@ function escapeHtml(text) {
     .replace(/'/g, "&#039;");
 }
 
-function showStatus(msg) {
+function showStatus(msg, autoClearMs = 0) {
+  if (statusTimer) {
+    clearTimeout(statusTimer);
+    statusTimer = null;
+  }
   statusDiv.innerText = msg;
+  if (msg && autoClearMs > 0) {
+    statusTimer = setTimeout(() => {
+      statusDiv.innerText = '';
+      statusTimer = null;
+    }, autoClearMs);
+  }
 }

@@ -11,6 +11,14 @@
   user-select: none;
 }
 
+/* Quiet / Zen Mode: pause idle animations */
+.spabot-wrapper.spabot-quiet .spabot-icon,
+.spabot-wrapper.spabot-quiet .spabot-icon *,
+.spabot-wrapper.spabot-quiet .spabot-icon *::before,
+.spabot-wrapper.spabot-quiet .spabot-icon *::after {
+  animation: none !important;
+}
+
 /* --- Robot Character (CSS Only) --- */
 
 .spabot-icon {
@@ -368,6 +376,7 @@
 
 .spabot-menu-search-box input {
   width: 100%;
+  box-sizing: border-box;
   padding: 4px 8px;
   border: 1px solid #ccc;
   border-radius: 12px; /* Pill shape */
@@ -594,6 +603,14 @@
   animation: spabotSubmenuFadeIn 0.2s forwards ease-out;
 }
 
+.spabot-submenu.spabot-submenu-right {
+  right: auto;
+  left: 100%;
+  margin-right: 0;
+  margin-left: 2px;
+  transform: translateX(-5px);
+}
+
 @keyframes spabotSubmenuFadeIn {
   to { opacity: 1; transform: translateX(0); }
 }
@@ -629,29 +646,6 @@
   border-top: 1px solid #ffe0b2;
   font-size: 12px;
   display: none;
-}
-
-/* --- Modal Styles --- */
-.spabot-modal-overlay {
-  position: fixed;
-  top: 0;
-  left: 0;
-  width: 100%;
-  height: 100%;
-  background: rgba(0,0,0,0.5);
-  z-index: 10002;
-  display: flex;
-  justify-content: center;
-  align-items: center;
-}
-
-.spabot-modal-content {
-  background: #fff;
-  padding: 20px;
-  border-radius: 6px;
-  width: 400px;
-  box-shadow: 0 4px 16px rgba(0,0,0,0.2);
-  font-family: 'Helvetica Neue', Arial, sans-serif;
 }
 
 /* Index Modal specific */
@@ -705,14 +699,14 @@
   border-bottom: none;
 }
 
-.idx-name {
+.spabot-idx-item .idx-name {
   font-weight: bold;
   color: #333;
   font-family: monospace;
   font-size: 13px;
 }
 
-.idx-desc {
+.spabot-idx-item .idx-desc {
   font-size: 12px;
   color: #666;
   margin-top: 2px;
@@ -1425,6 +1419,11 @@
   font-family: monospace;
   border-radius: 8px;
   text-shadow: 0 0 2px #ff00ff;
+}
+.spabot-bubble-neon::after, .spabot-bubble-neon::before {
+  background: #111;
+  border: 1px solid #ff00ff;
+  box-shadow: 0 0 4px #ff00ff;
 }
 /* 6. Bilibili TV */
 .spabot-bubble-bilibili {

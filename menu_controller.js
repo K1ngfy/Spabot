@@ -72,7 +72,14 @@
                 padding: '12px', zIndex: '2147483647', fontFamily: 'sans-serif',
                 boxShadow: '0 2px 5px rgba(0,0,0,0.2)', fontSize: '14px'
             });
-            div.innerHTML = '<strong>Spabot Updated</strong>: Please <a href="javascript:location.reload()" style="color:#fff;text-decoration:underline;font-weight:bold;">refresh the page</a> to reconnect.';
+            div.innerHTML = '<strong>Spabot Updated</strong>: Please <a href="#" id="spabot-reload-link" style="color:#fff;text-decoration:underline;font-weight:bold;">refresh the page</a> to reconnect.';
+            const reloadLink = div.querySelector('#spabot-reload-link');
+            if (reloadLink) {
+                reloadLink.addEventListener('click', (e) => {
+                    e.preventDefault();
+                    location.reload();
+                });
+            }
             
             const close = document.createElement('span');
             close.innerHTML = '&times;';
@@ -92,9 +99,19 @@
         if (data === undefined || data === null) {
            // Not initialized, save defaults
            const initialData = Array.isArray(defaults) ? defaults : [];
-           chrome.storage.local.set({ [key]: initialData }, () => {
+           try {
+             chrome.storage.local.set({ [key]: initialData }, () => {
+               if (chrome.runtime.lastError) {
+                 console.error('[Spabot] Storage init error:', chrome.runtime.lastError.message);
+                 this.checkInvalidated(chrome.runtime.lastError.message);
+               }
+               if (callback) callback(initialData);
+             });
+           } catch (e) {
+             console.error('[Spabot] Storage init exception:', e);
+             this.checkInvalidated(e.message);
              if (callback) callback(initialData);
-           });
+           }
         } else {
            // Already initialized
            if (callback) callback(data);
@@ -107,9 +124,19 @@
         this.load(key, (current) => {
             const list = Array.isArray(current) ? current : [];
             const updated = [...list, item];
-            chrome.storage.local.set({ [key]: updated }, () => {
-                if (callback) callback(updated);
-            });
+            try {
+              chrome.storage.local.set({ [key]: updated }, () => {
+                  if (chrome.runtime.lastError) {
+                    console.error('[Spabot] Storage save error:', chrome.runtime.lastError.message);
+                    this.checkInvalidated(chrome.runtime.lastError.message);
+                    return;
+                  }
+                  if (callback) callback(updated);
+              });
+            } catch (e) {
+              console.error('[Spabot] Storage save exception:', e);
+              this.checkInvalidated(e.message);
+            }
         });
     },
 
@@ -159,7 +186,6 @@
     init: function(inputEl) {
       this.inputElement = inputEl;
       this.createMenuDOM();
-      this.createModalDOM();
       if (IS_ELK) {
         this.createEsqlModalDOM();
         this.createDataviewModalDOM();
@@ -424,6 +450,22 @@
         ));
       }
 
+      // Quick link to Options / Settings page
+      const settingsLi = document.createElement('li');
+      settingsLi.innerText = 'Settings';
+      settingsLi.onclick = (e) => {
+        e.stopPropagation();
+        this.hide();
+        try {
+          if (chrome.runtime && chrome.runtime.sendMessage) {
+            chrome.runtime.sendMessage({ action: 'open_options' });
+          }
+        } catch (err) {
+          Storage.checkInvalidated(err.message);
+        }
+      };
+      actList.appendChild(settingsLi);
+
       menu.appendChild(actList);
       
       // ... msg area ...
@@ -434,15 +476,39 @@
 
       document.body.appendChild(menu);
       this.menuElement = menu;
-      
-      document.addEventListener('click', (e) => {
-        if (!this.menuElement) return;
-        if (this.menuElement.style.display === 'block' && 
-            !this.menuElement.contains(e.target) && 
-            !e.target.closest('.spabot-wrapper')) {
+
+      if (!this._outsideClickHandler) {
+        this._outsideClickHandler = (e) => {
+          if (!this.menuElement) return;
+          if (this.menuElement.style.display === 'block' &&
+              !this.menuElement.contains(e.target) &&
+              !e.target.closest('.spabot-wrapper')) {
+            this.hide();
+          }
+        };
+        document.addEventListener('click', this._outsideClickHandler);
+      }
+
+      if (!this._escapeKeyHandler) {
+        this._escapeKeyHandler = (e) => {
+          if (e.key !== 'Escape') return;
+          if (this.modalElement && this.modalElement.parentNode) {
+            this.modalElement.parentNode.removeChild(this.modalElement);
+            this.modalElement = null;
+          }
+          [
+            this.indexModalElement,
+            this.macroModalElement,
+            this.restModalElement,
+            this.esqlModalElement,
+            this.dataviewModalElement
+          ].forEach((m) => {
+            if (m && m.style.display === 'flex') m.style.display = 'none';
+          });
           this.hide();
-        }
-      });
+        };
+        document.addEventListener('keydown', this._escapeKeyHandler);
+      }
     },
 
     // --- Universal Add Modal ---
@@ -598,10 +664,6 @@
         };
     },
 
-    createModalDOM: function() {
-        // Deprecated
-    },
-    
     // --- Index Modal ---
     createIndexModalDOM: function() {
       if (this.indexModalElement) return;
@@ -835,11 +897,11 @@
         listEl.innerHTML = '';
 
         const esqlItems = this.activeEsqlList || [];
-        const lowerFilter = filterText.toLowerCase();
+        const lowerFilter = (filterText || '').toLowerCase();
 
         const filtered = esqlItems.filter(item =>
-            item.name.toLowerCase().includes(lowerFilter) ||
-            (item.desc && item.desc.toLowerCase().includes(lowerFilter))
+            (item && item.name && String(item.name).toLowerCase().includes(lowerFilter)) ||
+            (item && item.desc && String(item.desc).toLowerCase().includes(lowerFilter))
         );
 
         if (filtered.length === 0) {
@@ -867,11 +929,11 @@
         listEl.innerHTML = '';
 
         const dvs = this.activeDataviewList || [];
-        const lowerFilter = filterText.toLowerCase();
+        const lowerFilter = (filterText || '').toLowerCase();
 
         const filtered = dvs.filter(dv =>
-            dv.name.toLowerCase().includes(lowerFilter) ||
-            (dv.desc && dv.desc.toLowerCase().includes(lowerFilter))
+            (dv && dv.name && String(dv.name).toLowerCase().includes(lowerFilter)) ||
+            (dv && dv.desc && String(dv.desc).toLowerCase().includes(lowerFilter))
         );
 
         if (filtered.length === 0) {
@@ -926,11 +988,11 @@
         listEl.innerHTML = '';
         
         const indexes = this.activeIndexList || [];
-        const lowerFilter = filterText.toLowerCase();
+        const lowerFilter = (filterText || '').toLowerCase();
         
         const filtered = indexes.filter(idx => 
-            idx.name.toLowerCase().includes(lowerFilter) || 
-            (idx.desc && idx.desc.toLowerCase().includes(lowerFilter))
+            (idx && idx.name && String(idx.name).toLowerCase().includes(lowerFilter)) || 
+            (idx && idx.desc && String(idx.desc).toLowerCase().includes(lowerFilter))
         );
 
         if (filtered.length === 0) {
@@ -958,11 +1020,11 @@
         listEl.innerHTML = '';
         
         const macros = this.activeMacroList || [];
-        const lowerFilter = filterText.toLowerCase();
+        const lowerFilter = (filterText || '').toLowerCase();
         
         const filtered = macros.filter(mac => 
-            mac.name.toLowerCase().includes(lowerFilter) || 
-            (mac.desc && mac.desc.toLowerCase().includes(lowerFilter))
+            (mac && mac.name && String(mac.name).toLowerCase().includes(lowerFilter)) || 
+            (mac && mac.desc && String(mac.desc).toLowerCase().includes(lowerFilter))
         );
 
         if (filtered.length === 0) {
@@ -990,11 +1052,11 @@
         listEl.innerHTML = '';
         
         const restList = this.activeRestList || [];
-        const lowerFilter = filterText.toLowerCase();
+        const lowerFilter = (filterText || '').toLowerCase();
         
         const filtered = restList.filter(item => 
-            item.name.toLowerCase().includes(lowerFilter) || 
-            (item.desc && item.desc.toLowerCase().includes(lowerFilter))
+            (item && item.name && String(item.name).toLowerCase().includes(lowerFilter)) || 
+            (item && item.desc && String(item.desc).toLowerCase().includes(lowerFilter))
         );
 
         if (filtered.length === 0) {
@@ -1014,44 +1076,6 @@
                 this.restModalElement.style.display = 'none';
             };
             listEl.appendChild(li);
-        });
-    },
-
-    openAddModal: function() {
-        if (!this.modalElement) return;
-        
-        const selection = this.capturedSelection || window.getSelection().toString();
-        
-        document.getElementById('spabot-tpl-name').value = '';
-        document.getElementById('spabot-tpl-code').value = selection || '';
-        
-        this.modalElement.style.display = 'flex';
-        document.getElementById('spabot-tpl-name').focus();
-    },
-
-    closeAddModal: function() {
-        if (this.modalElement) {
-            this.modalElement.style.display = 'none';
-        }
-    },
-
-    handleModalSave: function() {
-        const name = document.getElementById('spabot-tpl-name').value.trim();
-        const code = document.getElementById('spabot-tpl-code').value;
-
-        if (!name) {
-            alert('Please enter a name.');
-            return;
-        }
-        if (!code) {
-            alert('Please enter SPL code.');
-            return;
-        }
-
-        const newTemplate = { label: name, code: code };
-        Storage.saveTemplate(newTemplate, () => {
-            this.loadTemplates();
-            this.closeAddModal();
         });
     },
 
@@ -1083,10 +1107,11 @@
       const flatItems = [];
       
       this.activeTemplates.forEach(item => {
+        if (!item || typeof item !== 'object') return;
         // Schema check: supports {name, value, group} AND {label, code}
-        const name = item.name || item.label;
-        const code = item.value || item.code;
-        const group = item.group;
+        const name = String(item.name || item.label || '');
+        const code = String(item.value || item.code || '');
+        const group = item.group ? String(item.group) : '';
         
         // Filter logic
         if (filterText) {
@@ -1169,8 +1194,10 @@
               
               folderLi.addEventListener('mouseenter', () => {
                   if (timer) clearTimeout(timer);
+                  // Flip submenu to the right if there is not enough room on the left
+                  const rect = folderLi.getBoundingClientRect();
+                  submenu.classList.toggle('spabot-submenu-right', rect.left < 310);
                   submenu.style.display = 'block';
-                  // Positioning logic... CSS handles left: 100%
               });
               
               folderLi.addEventListener('mouseleave', () => {
@@ -1193,20 +1220,26 @@
     },
     
     bindClick: function(element, item) {
-        const handleClick = (e) => {
+        // Prevent focus loss on mousedown so editor selection stays intact,
+        // and execute insertion once on click (avoiding double-insertion and
+        // ignoring non-primary mouse buttons).
+        element.addEventListener('mousedown', (e) => {
+          if (e.button === 0) {
+            e.preventDefault();
+          }
+        });
+
+        element.addEventListener('click', (e) => {
           e.preventDefault();
           e.stopPropagation();
-          
+
           if (!item.code) {
             console.error('[Spabot] Template has no code:', item);
             this.showMessage('⚠️ Error: Empty template code');
             return;
           }
           this.insertCode(item.code, true);
-        };
-
-        element.addEventListener('click', handleClick);
-        element.addEventListener('mousedown', handleClick);
+        });
     },
 
     toggle: function(anchorRect) {
@@ -1265,6 +1298,14 @@
     // extension for the current platform).
     destroy: function() {
       this.hide();
+      if (this._outsideClickHandler) {
+        document.removeEventListener('click', this._outsideClickHandler);
+        this._outsideClickHandler = null;
+      }
+      if (this._escapeKeyHandler) {
+        document.removeEventListener('keydown', this._escapeKeyHandler);
+        this._escapeKeyHandler = null;
+      }
       [
         this.menuElement,
         this.modalElement,
@@ -1312,10 +1353,6 @@
       this.hide();
     },
 
-    handleInsertUUID: function() {
-      this.insertCode(generateUUID(), false);
-    },
-
     updateInputValue: function(newValue, selectAll = false) {
       const el = this.inputElement;
       const isACE = el.classList.contains('ace_text-input');
@@ -1336,24 +1373,37 @@
         }
       }
 
+      let nextCursorPos = null;
+      let targetValue;
       if (selectAll) {
-        el.value = newValue;
+        targetValue = newValue;
       } else {
         const start = el.selectionStart || 0;
         const end = el.selectionEnd || 0;
-        const text = el.value;
-        el.value = text.substring(0, start) + newValue + text.substring(end);
+        const text = el.value || '';
+        targetValue = text.substring(0, start) + newValue + text.substring(end);
+        nextCursorPos = start + newValue.length;
       }
-      
+
       try {
-        const nativeInputValueSetter = Object.getOwnPropertyDescriptor(
-          window.HTMLTextAreaElement.prototype, 
-          "value"
-        ).set;
+        const proto = el.tagName === 'INPUT'
+          ? window.HTMLInputElement.prototype
+          : window.HTMLTextAreaElement.prototype;
+        const nativeInputValueSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
         if (nativeInputValueSetter) {
-            nativeInputValueSetter.call(el, el.value);
+          nativeInputValueSetter.call(el, targetValue);
+        } else {
+          el.value = targetValue;
         }
-      } catch (e) { }
+      } catch (e) {
+        el.value = targetValue;
+      }
+
+      if (nextCursorPos !== null && typeof el.setSelectionRange === 'function') {
+        try {
+          el.setSelectionRange(nextCursorPos, nextCursorPos);
+        } catch (e) { }
+      }
 
       const events = ['input', 'change', 'blur', 'focus'];
       events.forEach(type => {
